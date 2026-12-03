@@ -15,6 +15,12 @@
  *
  * The payload keys and their ORDER mirror the Google Sheet header row defined in
  * the Apps Script (README §14). Keep the two in sync when adding fields.
+ *
+ * SMILE-CombinedReport addition (PD-1): the payload also carries `timeSeries`,
+ * the already-computed indicator time series of BOTH arms resampled to 5 Hz
+ * (200 ms bins, mean of valid samples, null when a bin has none). The Apps
+ * Script writes it to a SEPARATE "TimeSeries" tab. The Results row, the
+ * analysis and the classification are unchanged.
  */
 
 import type {
@@ -117,6 +123,60 @@ function normOutcomeFor(
   return c ? c.outcome : '';
 }
 
+// ── PD-1: time series for the "TimeSeries" tab ─────────────────────────────
+
+/** [column name, accessor, decimals]. Order = column order in the tab. */
+const SERIES_COLUMNS: Array<[string, (i: MicroMovementIndicators) => TimeSeriesIndicator | undefined, number]> = [
+  ['wrist_drift', (i) => i.wristDrift, 4],
+  ['palm_rotation_deg', (i) => i.palmRotationChange, 1],
+  ['elbow_flexion_deg', (i) => i.elbowFlexionChange, 1],
+  ['arm_to_torso_deg', (i) => i.armToTorsoChange, 1],
+  ['finger_curl', (i) => i.fingerCurlChange, 3],
+  ['finger_spread', (i) => i.fingerSpreadChange, 3],
+  ['wrist_tremor_amp', (i) => i.wristTremorAmplitude, 4],
+  ['elbow_drift', (i) => i.elbowDrift, 4],
+  ['stability', (i) => i.stability, 3],
+];
+const SERIES_BIN_MS = 200; // 5 Hz
+
+/** Resample one arm's series into rows [t_s, ...values] (null = no valid sample in the bin). */
+function armSeries(ind: MicroMovementIndicators | undefined): Array<Array<number | null>> {
+  if (!ind) return [];
+  const bins = new Map<number, Array<{ s: number; n: number }>>();
+  SERIES_COLUMNS.forEach(([, get], col) => {
+    const ts = get(ind);
+    if (!ts || !ts.measurable || !Array.isArray(ts.samples)) return;
+    for (const smp of ts.samples) {
+      if (!Number.isFinite(smp.timestamp) || !Number.isFinite(smp.value)) continue;
+      const b = Math.floor(smp.timestamp / SERIES_BIN_MS);
+      let row = bins.get(b);
+      if (!row) {
+        row = SERIES_COLUMNS.map(() => ({ s: 0, n: 0 }));
+        bins.set(b, row);
+      }
+      row[col].s += smp.value;
+      row[col].n += 1;
+    }
+  });
+  return Array.from(bins.keys())
+    .sort((x, y) => x - y)
+    .map((b) => {
+      const row = bins.get(b) ?? [];
+      const values = row.map((c, i) => (c.n ? round(c.s / c.n, SERIES_COLUMNS[i][2]) : null));
+      return [round((b * SERIES_BIN_MS) / 1000, 2), ...values];
+    });
+}
+
+/** Both arms' time series in a compact table form. */
+function buildTimeSeries(a: PronatorDriftAssessment) {
+  return {
+    binMs: SERIES_BIN_MS,
+    columns: ['t_s', ...SERIES_COLUMNS.map(([name]) => name)],
+    left: armSeries(a.leftIndicators),
+    right: armSeries(a.rightIndicators),
+  };
+}
+
 /**
  * Posts the assessment to the configured Google Sheet. No-op when no URL is set.
  * Never throws; failures are swallowed so the UI is never affected.
@@ -127,6 +187,14 @@ export function exportToSheets(a: PronatorDriftAssessment): void {
 
   const comparisons = a.normComparisons ?? [];
   const p = a.participant;
+
+  // PD-1: never let the detail block break the main export.
+  let timeSeries: ReturnType<typeof buildTimeSeries> | null = null;
+  try {
+    timeSeries = buildTimeSeries(a);
+  } catch {
+    timeSeries = null;
+  }
 
   const payload = {
     // ── Participant intake (entered at the start) ──────────────────────────
@@ -174,6 +242,9 @@ export function exportToSheets(a: PronatorDriftAssessment): void {
     normPalmRotation: normOutcomeFor(comparisons, 'palmRotationChange'),
     normWristTremorFreq: normOutcomeFor(comparisons, 'wristTremorDominantFrequency'),
     anyIndicatorOutsideRange: comparisons.some((c) => c.outcome === 'outside'),
+
+    // ── PD-1: time series for the separate "TimeSeries" tab ───────────────
+    timeSeries,
   };
 
   // text/plain avoids a CORS preflight; the Apps Script parses JSON from the body.
